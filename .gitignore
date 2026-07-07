@@ -1,0 +1,5 @@
+target/
+.devbox/
+*.class
+*.jar
+*.war

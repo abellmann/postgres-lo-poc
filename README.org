@@ -1,0 +1,156 @@
+#+TITLE: PostgreSQL Large Object API – POC
+#+AUTHOR: Andreas Bellmann
+#+FILETAGS: :ai_generated:
+
+#+begin_quote
+*Hinweis:* Dieser Code und diese Dokumentation wurden mit Unterstützung von
+Claude (Anthropic) generiert und dienen als Proof of Concept.
+#+end_quote
+
+* Problemstellung
+
+Datei-Uploads aus einer XML-RPC-API in eine PostgreSQL-Datenbank.
+Die Dateigröße ist beim Upload nicht bekannt (kein Content-Length).
+
+Die zentrale Frage: Wird ein =InputStream= beim JDBC-Insert vollständig im Heap
+gepuffert, oder findet echtes Streaming statt?
+
+* Analysierte Alternativen
+
+** Option A: =setBinaryStream= / =setBlob= auf =bytea=-Spalte
+
+Der Standard-JDBC-Weg.
+
+*** Verhalten des pgjdbc-Treibers
+
+Das PostgreSQL Wire Protocol (Extended Query / Bind-Message) erfordert, dass die
+Länge jedes Parameters *vor* den eigentlichen Bytes im Protokoll steht. Der Treiber
+muss daher die Gesamtgröße kennen, bevor er sendet.
+
+Konkret (pgjdbc PR #220):
+
+- Ohne Länge :: Stream wird vollständig gepuffert – unter 50 KB im Heap,
+  darüber in einer Temporärdatei (=MAX_MEMORY_BUFFER_BYTES=).
+- Mit Länge :: Der Treiber liest exakt =length= Bytes, puffert aber dennoch
+  intern, um den Bind-Message-Header korrekt zu setzen.
+
+*Fazit*: Kein echtes Streaming. Bei parallelen Uploads führt das zu
+signifikantem Speicherverbrauch.
+
+**** Offizielle Doku
+
+#+begin_quote
+"The BYTEA data type is not well suited for storing very large amounts of
+binary data."
+— jdbc.postgresql.org/documentation/binary-data/
+#+end_quote
+
+** Option B: Filesystem als Zwischenspeicher + =setBinaryStream= mit Länge
+
+Datei zunächst auf das Filesystem schreiben → Größe via =Files.size()= ermitteln
+→ =setBinaryStream(index, stream, length)= mit bekannter Länge.
+
+| Gelöstes Problem | Unbekannte Länge beim JDBC-Aufruf |
+| Offenes Problem  | pgjdbc puffert =bytea=-Daten trotzdem im Heap |
+
+Der Memory-Peak beim DB-Insert bleibt identisch zur direkten Variante.
+Zusätzlicher Aufwand: Disk-I/O und Temp-File-Management.
+
+*Empfehlung*: Nur sinnvoll, wenn Portabilität wichtiger ist als
+Speichereffizienz und Dateien klein genug sind (< 50–100 MB).
+
+** Option C: MinIO / Object Storage
+
+S3-kompatibler Object Store – entweder extern oder als Deployment im
+Kubernetes-Cluster (MinIO Operator).
+
+| Pro  | Echtes Streaming, kein DB-Blob-Overhead, portabel, skalierbar |
+| Con  | Zusätzliche Infrastruktur erforderlich                         |
+
+Im konkreten Cluster-Kontext (ONTAP-basierter Storage, kein ODF/Rook-Ceph)
+wäre MinIO auf einem ONTAP-PVC die einfachste Option.
+
+** Option D: PostgreSQL Large Object API ← *gewählter Ansatz*
+
+Postgres-spezifische API über =LargeObjectManager= (pgjdbc).
+
+Statt eines =bytea=-Wertes wird nur eine =OID= (Referenz) in der Tabelle
+gespeichert. Die eigentlichen Daten liegen in =pg_largeobject=.
+
+Jeder =lo.write(buf, 0, read)=-Aufruf ist ein eigenständiger DB-Roundtrip –
+nie mehr als Puffergröße (~8 KB) liegt gleichzeitig im Heap.
+
+| Pro  | Echtes Streaming ohne vollständige Heap-Pufferung |
+| Pro  | Keine externe Infrastruktur nötig                 |
+| Con  | Postgres-spezifisch (nicht portabel)              |
+| Con  | Alle LO-Operationen erfordern eine offene Transaktion |
+| Con  | =lo_unlink()= muss explizit beim Löschen aufgerufen werden |
+
+*** Datenbankschema
+
+#+begin_src sql
+CREATE TABLE document (
+    id         BIGSERIAL    PRIMARY KEY,
+    filename   TEXT         NOT NULL,
+    mime_type  TEXT         NOT NULL,
+    lo_oid     OID          NOT NULL,
+    created_at TIMESTAMPTZ  DEFAULT now()
+);
+#+end_src
+
+*** Transaktionsanforderung beim Download
+
+=LargeObject.read()= setzt eine offene Transaktion voraus. Bei Spring MVC mit
+=StreamingResponseBody= wird der HTTP-Body außerhalb der Controller-Methode
+geschrieben – also außerhalb einer =@Transactional=-Annotation. Lösung:
+=TransactionTemplate= explizit im Service nutzen.
+
+#+begin_src java
+public StreamingResponseBody streamDocument(long id) {
+    return outputStream -> transactionTemplate.execute(status -> {
+        documentRepository.load(id, outputStream);
+        return null;
+    });
+}
+#+end_src
+
+* Projektstruktur
+
+#+begin_example
+src/
+├── main/
+│   ├── java/de/lbv/poc/pglo/
+│   │   ├── DocumentMetadata.java          # Record: id, filename, mimeType
+│   │   ├── DocumentNotFoundException.java
+│   │   ├── DocumentRepository.java        # Interface
+│   │   └── PostgresDocumentRepository.java
+│   └── resources/
+│       ├── application.properties
+│       └── db/migration/
+│           └── V1__create_document_table.sql   # Flyway-Migration
+└── test/
+    └── java/de/lbv/poc/pglo/
+        └── PostgresDocumentRepositoryIT.java   # Testcontainers-IT
+#+end_example
+
+* Build & Test
+
+Voraussetzung: [[https://www.jetify.com/devbox][devbox]] und Docker (für Testcontainers).
+
+#+begin_src shell
+devbox shell          # Entwicklungsumgebung starten (Java 21, Maven 3.9)
+devbox run build      # Kompilieren ohne Tests
+devbox run test       # Integrationstests (startet Postgres via Testcontainers)
+#+end_src
+
+Einzelnen Test ausführen:
+
+#+begin_src shell
+TEST=PostgresDocumentRepositoryIT devbox run test-single
+#+end_src
+
+* Weiterführende Quellen
+
+- [[https://jdbc.postgresql.org/documentation/binary-data/][pgjdbc – Storing Binary Data]]
+- [[https://github.com/pgjdbc/pgjdbc/pull/220][pgjdbc PR #220: setBinaryStream ohne Länge]]
+- [[https://github.com/pgjdbc/pgjdbc/blob/master/pgjdbc/src/main/java/org/postgresql/largeobject/LargeObjectManager.java][pgjdbc LargeObjectManager (Quellcode)]]
